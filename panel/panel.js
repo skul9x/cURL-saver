@@ -308,9 +308,12 @@ function downloadBlob(blob, filename) {
 }
 
 function isXhrOrFetch(entry) {
-  const type = entry._resourceType;
+  const type = (entry._resourceType || '').toLowerCase();
+  
+  // 1. Strict Whitelist by Resource Type (Chrome DevTools standard types)
   if (type === 'xhr' || type === 'fetch') return true;
   
+  // 2. Fallback: Check headers if type is not clearly identified (some edge cases)
   const headers = entry.request.headers;
   const hasXhrHeader = headers.some(h => 
     h.name.toLowerCase() === 'x-requested-with' && 
@@ -318,11 +321,13 @@ function isXhrOrFetch(entry) {
   );
   if (hasXhrHeader) return true;
 
-  const mimeType = entry.response.content.mimeType.toLowerCase();
-  const blacklistedMimes = ['image/', 'text/css', 'application/javascript', 'font/', 'text/html'];
-  if (blacklistedMimes.some(mime => mimeType.startsWith(mime))) return false;
+  // 3. Fallback: Check MIME type for JSON/XML which are almost always API responses
+  const mimeType = (entry.response.content.mimeType || '').toLowerCase();
+  const apiMimes = ['application/json', 'application/xml', 'text/xml', 'application/ld+json'];
+  if (apiMimes.some(mime => mimeType.includes(mime))) return true;
 
-  return true; 
+  // 4. Everything else (CSS, JS, Fonts, Images, HTML, etc.) is ignored by default
+  return false; 
 }
 
 // --- History Logic ---
