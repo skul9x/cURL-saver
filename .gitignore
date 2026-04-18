@@ -1,0 +1,22 @@
+# Dependency directories
+node_modules/
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Agent/Environment files
+.gemini/
+plans/
+outputs/
+.history/
+.vscode/
+
+# Artifacts
+*.zip
+*.log
+
+# Personal/Sensitive
+.env
+secret.json
+token.txt

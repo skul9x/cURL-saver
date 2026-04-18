@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body class="dark">
+  <div id="app">
+    <!-- Toolbar -->
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <button id="record-btn" class="btn btn-icon ripple" title="Record (Ctrl+R)">
+          <span class="icon record-icon"></span>
+          <span class="btn-text">Record</span>
+        </button>
+        <button id="stop-btn" class="btn btn-icon ripple" title="Stop (Ctrl+S)" disabled>
+          <span class="icon stop-icon"></span>
+          <span class="btn-text">Stop</span>
+        </button>
+        <div class="divider"></div>
+        <button id="clear-btn" class="btn btn-icon ripple" title="Clear List">
+          <span class="icon clear-icon"></span>
+          <span class="btn-text">Clear</span>
+        </button>
+        <button id="history-btn" class="btn btn-icon ripple" title="Session History">
+          <span class="icon history-icon"></span>
+          <span class="btn-text">History</span>
+        </button>
+      </div>
+      <div class="toolbar-center">
+        <div class="search-box">
+          <span class="icon search-icon"></span>
+          <input type="text" id="filter-input" placeholder="Filter by URL...">
+          <select id="method-filter">
+            <option value="ALL">ALL</option>
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+            <option value="DELETE">DELETE</option>
+            <option value="PATCH">PATCH</option>
+          </select>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        <button id="export-btn" class="btn btn-primary ripple" disabled>
+          <span class="icon export-icon"></span>
+          📦 Export Selected (<span id="selected-count">0</span>)
+        </button>
+      </div>
+    </header>
+
+    <main class="content-split">
+      <!-- Request List Area -->
+      <section class="request-pane">
+        <div class="list-header">
+          <div class="col-check">
+            <input type="checkbox" id="select-all-check">
+          </div>
+          <div class="col-method">Method</div>
+          <div class="col-url">URL</div>
+          <div class="col-status">Status</div>
+          <div class="col-time">Time</div>
+          <div class="col-size">Size</div>
+        </div>
+        
+        <div id="empty-state" class="empty-state">
+          <div class="empty-content">
+            <div class="record-pulse-large"></div>
+            <h3>No requests captured yet</h3>
+            <p>Click <strong>Record</strong> and interact with the page to capture XHR/Fetch requests.</p>
+          </div>
+        </div>
+
+        <div id="request-list" class="request-list scrollbar hidden">
+          <!-- Dynamic rows go here -->
+        </div>
+      </section>
+
+      <!-- Detail Panel -->
+      <section id="detail-panel" class="detail-pane hidden">
+        <div class="detail-header">
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="curl">cURL</button>
+            <button class="tab-btn" data-tab="response">Response</button>
+            <button class="tab-btn" data-tab="headers">Headers</button>
+          </div>
+          <div class="detail-actions">
+            <button id="copy-btn" class="btn btn-sm ripple">📋 Copy</button>
+            <button id="close-detail" class="btn btn-sm ripple">✕ Close</button>
+          </div>
+        </div>
+        <div class="detail-content scrollbar">
+          <pre id="detail-view" class="code-view"><code></code></pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- History Overlay -->
+    <div id="history-overlay" class="overlay hidden">
+      <div class="history-content">
+        <div class="overlay-header">
+          <h2>Session History</h2>
+          <button id="close-history" class="btn-close">✕</button>
+        </div>
+        <div class="history-toolbar">
+          <input type="text" id="history-search" placeholder="Search history...">
+          <button id="clear-history" class="btn btn-sm ripple">Delete All</button>
+        </div>
+        <div id="history-list" class="history-list scrollbar">
+          <!-- History items go here -->
+        </div>
+      </div>
+    </div>
+
+    <!-- Export Progress Overlay -->
+    <div id="progress-overlay" class="overlay hidden">
+      <div class="progress-box">
+        <h3>Exporting...</h3>
+        <div class="progress-bar-container">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+        <div id="progress-status">Generating ZIP...</div>
+      </div>
+    </div>
+
+    <!-- Toasts -->
+    <div id="toast-container" class="toast-container"></div>
+
+    <!-- Status Bar -->
+    <footer class="status-bar">
+      <div id="status-text">Ready</div>
+      <div id="capture-count">Captured: 0</div>
+    </footer>
+  </div>
+  <script src="../lib/jszip.min.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
+

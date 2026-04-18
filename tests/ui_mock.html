@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>UI Mock Test - cURL & Response Saver</title>
+  <link rel="stylesheet" href="../panel/panel.css">
+  <style>
+    /* Add some test controls to mock network requests */
+    .test-controls {
+      position: fixed;
+      bottom: 40px;
+      right: 20px;
+      background: #333;
+      padding: 10px;
+      border: 1px solid #555;
+      z-index: 1000;
+      border-radius: 8px;
+    }
+    .test-controls button {
+      display: block;
+      width: 100%;
+      margin: 5px 0;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body class="dark">
+  <!-- Original Panel HTML Content -->
+  <div id="app">
+    <!-- Toolbar -->
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <button id="record-btn" class="btn btn-icon ripple" title="Record (Ctrl+R)">
+          <span class="icon record-icon"></span>
+          <span class="btn-text">Record</span>
+        </button>
+        <button id="stop-btn" class="btn btn-icon ripple" title="Stop (Ctrl+S)" disabled>
+          <span class="icon stop-icon"></span>
+          <span class="btn-text">Stop</span>
+        </button>
+        <div class="divider"></div>
+        <button id="clear-btn" class="btn btn-icon ripple" title="Clear List">
+          <span class="icon clear-icon"></span>
+          <span class="btn-text">Clear</span>
+        </button>
+      </div>
+      <div class="toolbar-center">
+        <div class="search-box">
+          <span class="icon search-icon"></span>
+          <input type="text" id="filter-input" placeholder="Filter by URL...">
+          <select id="method-filter">
+            <option value="ALL">ALL</option>
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+            <option value="DELETE">DELETE</option>
+            <option value="PATCH">PATCH</option>
+          </select>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        <button id="export-btn" class="btn btn-primary ripple" disabled>
+          <span class="icon export-icon"></span>
+          📦 Export Selected (<span id="selected-count">0</span>)
+        </button>
+      </div>
+    </header>
+
+    <main class="content-split">
+      <section class="request-pane">
+        <div class="list-header">
+          <div class="col-check">
+            <input type="checkbox" id="select-all-check">
+          </div>
+          <div class="col-method">Method</div>
+          <div class="col-url">URL</div>
+          <div class="col-status">Status</div>
+          <div class="col-time">Time</div>
+          <div class="col-size">Size</div>
+        </div>
+        
+        <div id="empty-state" class="empty-state">
+          <div class="empty-content">
+            <div class="record-pulse-large"></div>
+            <h3>No requests captured yet</h3>
+            <p>Click <strong>Record</strong> and interact with the page to capture XHR/Fetch requests.</p>
+          </div>
+        </div>
+
+        <div id="request-list" class="request-list scrollbar hidden">
+        </div>
+      </section>
+
+      <section id="detail-panel" class="detail-pane hidden">
+        <div class="detail-header">
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="curl">cURL</button>
+            <button class="tab-btn" data-tab="response">Response</button>
+            <button class="tab-btn" data-tab="headers">Headers</button>
+          </div>
+          <div class="detail-actions">
+            <button id="copy-btn" class="btn btn-sm ripple">📋 Copy</button>
+            <button id="close-detail" class="btn btn-sm ripple">✕ Close</button>
+          </div>
+        </div>
+        <div class="detail-content scrollbar">
+          <pre id="detail-view" class="code-view"><code></code></pre>
+        </div>
+      </section>
+    </main>
+
+    <footer class="status-bar">
+      <div id="status-text">Ready</div>
+      <div id="capture-count">Captured: 0</div>
+    </footer>
+  </div>
+
+  <div class="test-controls">
+    <strong>Mock Controls</strong>
+    <button onclick="mockRequest('GET', 'https://api.example.com/users', 200, 450, 1240)">Add GET User</button>
+    <button onclick="mockRequest('POST', 'https://api.example.com/login', 201, 1200, 512)">Add POST Login</button>
+    <button onclick="mockRequest('PUT', 'https://api.example.com/profile/123', 403, 300, 89)">Add PUT Error</button>
+    <button onclick="mockRequest('DELETE', 'https://api.example.com/item/45', 204, 250, 0)">Add DELETE</button>
+  </div>
+
+  <script src="../panel/panel.js"></script>
+  <script>
+    // Mock chrome.devtools for testing
+    window.chrome = {
+      devtools: {
+        network: {
+          onRequestFinished: {
+            addListener: function(callback) {
+              window.mockRequest = (method, url, status, time, size) => {
+                const entry = {
+                  _resourceType: 'xhr',
+                  request: {
+                    method: method,
+                    url: url,
+                    headers: [
+                      { name: 'Content-Type', value: 'application/json' },
+                      { name: 'Authorization', value: 'Bearer test-token' }
+                    ],
+                    postData: method === 'POST' ? { mimeType: 'application/json', text: '{"username":"test"}' } : null
+                  },
+                  response: {
+                    status: status,
+                    headers: [
+                      { name: 'Content-Type', value: 'application/json' }
+                    ],
+                    content: {
+                      mimeType: 'application/json',
+                      size: size
+                    }
+                  },
+                  time: time,
+                  getContent: (cb) => cb('{"status":"success","data":{"id":123}}', null)
+                };
+                callback(entry);
+              };
+            }
+          }
+        }
+      }
+    };
+
+    // Re-initialize to pick up the mock
+    updateRecordingUI();
+    renderRequestList();
+  </script>
+</body>
+</html>
