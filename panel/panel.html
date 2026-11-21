@@ -26,6 +26,11 @@
           <span class="icon history-icon"></span>
           <span class="btn-text">History</span>
         </button>
+        <div class="divider"></div>
+        <label class="checkbox-label" title="Preserve log across navigation">
+          <input type="checkbox" id="preserve-log-check">
+          <span>Preserve log</span>
+        </label>
       </div>
       <div class="toolbar-center">
         <div class="search-box">
@@ -90,6 +95,7 @@
           </div>
         </div>
         <div class="detail-content scrollbar">
+          <div id="detail-banner" class="detail-banner hidden"></div>
           <pre id="detail-view" class="code-view"><code></code></pre>
         </div>
       </section>

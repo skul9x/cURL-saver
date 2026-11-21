@@ -10,6 +10,8 @@ const state = {
   selectedIds: new Set(),
   activeRequestId: null,
   activeTab: 'curl',
+  maxRequests: 300,
+  preserveLog: false,
   filter: {
     url: '',
     method: 'ALL'
@@ -19,12 +21,13 @@ const state = {
 };
 
 // --- DOM Elements ---
-const elements = {
+const elements = typeof document !== 'undefined' ? {
   recordBtn: document.getElementById('record-btn'),
   stopBtn: document.getElementById('stop-btn'),
   clearBtn: document.getElementById('clear-btn'),
   exportBtn: document.getElementById('export-btn'),
   historyBtn: document.getElementById('history-btn'),
+  preserveLogCheck: document.getElementById('preserve-log-check'),
   filterInput: document.getElementById('filter-input'),
   methodFilter: document.getElementById('method-filter'),
   selectAllCheck: document.getElementById('select-all-check'),
@@ -32,6 +35,7 @@ const elements = {
   requestList: document.getElementById('request-list'),
   emptyState: document.getElementById('empty-state'),
   detailPanel: document.getElementById('detail-panel'),
+  detailBanner: document.getElementById('detail-banner'),
   detailView: document.querySelector('#detail-view code'),
   copyBtn: document.getElementById('copy-btn'),
   closeDetail: document.getElementById('close-detail'),
@@ -51,9 +55,85 @@ const elements = {
   progressBar: document.getElementById('progress-bar'),
   progressStatus: document.getElementById('progress-status'),
   toastContainer: document.getElementById('toast-container')
+} : {
+  detailPanel: { classList: { add: () => {}, remove: () => {}, contains: () => false } },
+  detailBanner: { textContent: '', className: '', classList: { add: () => {}, remove: () => {}, contains: () => false } },
+  detailView: { textContent: '' },
+  captureCount: { textContent: '' }
 };
 
+// --- Response Body LRU & Truncation Constants ---
+const MAX_PREVIEW_BODY_SIZE = 500 * 1024; // 500 KB
+const MAX_BODY_CACHE_COUNT = 50;
+const MAX_JSON_PRETTY_SIZE = 300 * 1024; // 300 KB
+const bodyLruQueue = []; // Array of request IDs tracking body retention order
+
+function isBinaryContentType(mimeType) {
+  if (!mimeType) return false;
+  const mime = mimeType.toLowerCase();
+  return mime.startsWith('image/') || 
+         mime.startsWith('video/') || 
+         mime.startsWith('audio/') || 
+         mime === 'application/pdf' ||
+         mime === 'application/zip' ||
+         mime === 'application/x-zip-compressed' ||
+         mime === 'application/x-tar' ||
+         mime === 'application/x-gzip' ||
+         mime === 'application/octet-stream';
+}
+
+function trackAndEvictBody(requestId) {
+  bodyLruQueue.push(requestId);
+  if (bodyLruQueue.length > MAX_BODY_CACHE_COUNT) {
+    const evictedId = bodyLruQueue.shift();
+    const req = state.requests.find(r => r.id === evictedId);
+    if (req && !req.bodyEvicted) {
+      const isSentinel = typeof req.responseBody === 'string' && (
+        req.responseBody.startsWith('[Binary content') ||
+        req.responseBody === '[204 No Content]' ||
+        req.responseBody === '[Empty response]'
+      );
+      if (!isSentinel) {
+        req.responseBody = '[Response body evicted from RAM to preserve performance]';
+        req.bodyEvicted = true;
+        if (state.activeRequestId === evictedId && state.activeTab === 'response') {
+          updateDetailView();
+        }
+      }
+    }
+  }
+}
+
+// --- Ring Buffer Logic ---
+function addRequestToBuffer(requestData) {
+  state.requests.push(requestData);
+  let evictedItem = null;
+  if (state.requests.length > state.maxRequests) {
+    evictedItem = state.requests.shift();
+    if (evictedItem) {
+      state.selectedIds.delete(evictedItem.id);
+      if (state.activeRequestId === evictedItem.id) {
+        state.activeRequestId = null;
+        if (elements.detailPanel) {
+          elements.detailPanel.classList.add('hidden');
+        }
+      }
+    }
+  }
+  return evictedItem;
+}
+
 // --- Helpers ---
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
 function generateId() {
   return Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
 }
@@ -90,15 +170,22 @@ function formatFullDate(date) {
 }
 
 function showToast(message, type = 'info') {
+  if (typeof document === 'undefined' || !elements || !elements.toastContainer) return;
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
   
+  const iconSpan = document.createElement('span');
   let icon = 'ℹ️';
   if (type === 'success') icon = '✅';
   if (type === 'error') icon = '❌';
   if (type === 'warning') icon = '⚠️';
+  iconSpan.textContent = icon;
   
-  toast.innerHTML = `<span>${icon}</span><span>${message}</span>`;
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = message; // Safe textContent prevents XSS
+  
+  toast.appendChild(iconSpan);
+  toast.appendChild(msgSpan);
   elements.toastContainer.appendChild(toast);
   
   setTimeout(() => {
@@ -189,7 +276,7 @@ function generateFileName(req) {
 function formatRequestFile(req) {
   let responseBody = req.responseBody;
   try {
-    if (responseBody) {
+    if (responseBody && !req.bodyEvicted && !responseBody.startsWith('[') && responseBody.length <= MAX_JSON_PRETTY_SIZE) {
       const parsed = JSON.parse(responseBody);
       responseBody = JSON.stringify(parsed, null, 2);
     }
@@ -259,8 +346,11 @@ async function exportSelectedRequests() {
       const content = formatRequestFile(req);
       zip.file(fileName, content);
       
-      const progress = 10 + Math.floor((i / total) * 70);
-      if (i % 5 === 0) updateProgress(progress, `Processing ${i + 1}/${total}...`);
+      if (i % 5 === 0 || i === total - 1) {
+        const progress = 10 + Math.floor((i / total) * 70);
+        updateProgress(progress, `Processing ${i + 1}/${total}...`);
+        await new Promise(resolve => setTimeout(resolve, 0)); // Yield to main thread
+      }
     }
 
     updateProgress(85, "Generating ZIP archive...");
@@ -304,7 +394,7 @@ function downloadBlob(blob, filename) {
   setTimeout(() => {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, 100);
+  }, 60000); // 60s safe margin
 }
 
 function isXhrOrFetch(entry) {
@@ -331,9 +421,11 @@ function isXhrOrFetch(entry) {
 }
 
 // --- History Logic ---
+const MAX_HISTORY_SESSIONS = 25;
 
 async function saveSessionToHistory(sessionData) {
-  if (sessionData.length === 0) return;
+  if (!sessionData || sessionData.length === 0) return;
+  if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
 
   try {
     const { sessions = [] } = await chrome.storage.local.get('sessions');
@@ -350,30 +442,31 @@ async function saveSessionToHistory(sessionData) {
       requests: sessionData.map(r => ({
         id: r.id,
         method: r.method,
-        url: r.url,
+        url: r.url && r.url.length > 500 ? r.url.substring(0, 500) + '...' : r.url,
         status: r.status,
         timestamp: r.timestamp,
         curl: r.curl,
         size: r.size,
-        responseHeaders: r.responseHeaders,
-        requestHeaders: r.requestHeaders
-        // Note: responseBody is excluded to save chrome.storage space
+        time: r.time
       }))
     };
 
     sessions.unshift(session);
-    if (sessions.length > 50) sessions.length = 50;
+    if (sessions.length > MAX_HISTORY_SESSIONS) {
+      sessions.length = MAX_HISTORY_SESSIONS;
+    }
     
     await chrome.storage.local.set({ sessions });
     state.history = sessions;
   } catch (e) {
-    console.error("Failed to save history:", e);
+    console.error("Storage save failed:", e);
+    showToast("Failed to save history: Storage full or quota exceeded", "warning");
   }
 }
 
 async function loadHistory() {
   try {
-    if (typeof chrome !== 'undefined' && chrome.storage) {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
       const { sessions = [] } = await chrome.storage.local.get('sessions');
       state.history = sessions;
       renderHistory();
@@ -384,9 +477,10 @@ async function loadHistory() {
 }
 
 function renderHistory() {
+  if (typeof document === 'undefined' || !elements.historySearch || !elements.historyList) return;
   const searchTerm = elements.historySearch.value.toLowerCase();
   const filtered = state.history.filter(s => 
-    s.requests.some(r => r.url.toLowerCase().includes(searchTerm)) ||
+    s.requests.some(r => r.url && r.url.toLowerCase().includes(searchTerm)) ||
     s.date.includes(searchTerm)
   );
 
@@ -403,7 +497,7 @@ function renderHistory() {
     
     item.innerHTML = `
       <div class="history-item-info">
-        <div class="history-item-url">${session.requests[0]?.url.substring(0, 80) || 'Empty Session'}...</div>
+        <div class="history-item-url">${escapeHtml(session.requests[0]?.url.substring(0, 80) || 'Empty Session')}...</div>
         <div class="history-item-meta">
           <span>📅 ${formatFullDate(session.date)}</span>
           <span>📦 ${session.requestCount} requests</span>
@@ -431,14 +525,31 @@ function renderHistory() {
 
 async function deleteSession(id) {
   state.history = state.history.filter(s => s.id !== id);
-  if (typeof chrome !== 'undefined' && chrome.storage) {
-    await chrome.storage.local.set({ sessions: state.history });
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      await chrome.storage.local.set({ sessions: state.history });
+    } catch (e) {
+      console.error("Storage delete failed:", e);
+      showToast("Failed to update history", "warning");
+    }
   }
   renderHistory();
 }
 
 function restoreSession(session) {
-  state.requests = session.requests;
+  if (!session || !session.requests) return;
+  pendingRenderQueue = [];
+  isFrameScheduled = false;
+  bodyLruQueue.length = 0;
+  state.requests = session.requests.map(r => ({
+    ...r,
+    requestHeaders: r.requestHeaders || [],
+    responseHeaders: r.responseHeaders || [],
+    requestCookies: r.requestCookies || [],
+    responseBody: r.responseBody || '[Archived session - Response body not stored]',
+    bodyEvicted: false,
+    bodyTruncated: false
+  }));
   state.selectedIds = new Set(state.requests.map(r => r.id));
   state.status = 'idle';
   updateRecordingUI();
@@ -448,82 +559,160 @@ function restoreSession(session) {
 // --- UI Logic ---
 
 function updateRecordingUI() {
+  if (!elements || !elements.recordBtn) return;
   if (state.status === 'recording') {
     elements.recordBtn.classList.add('recording');
     elements.recordBtn.disabled = true;
-    elements.stopBtn.disabled = false;
-    elements.statusText.textContent = 'Recording...';
+    if (elements.stopBtn) elements.stopBtn.disabled = false;
+    if (elements.statusText) elements.statusText.textContent = 'Recording...';
   } else {
     elements.recordBtn.classList.remove('recording');
     elements.recordBtn.disabled = false;
-    elements.stopBtn.disabled = true;
-    elements.statusText.textContent = 'Idle';
+    if (elements.stopBtn) elements.stopBtn.disabled = true;
+    if (elements.statusText) elements.statusText.textContent = 'Idle';
   }
 }
 
+// --- Rendering & Batch Queue Logic ---
+let pendingRenderQueue = [];
+let isFrameScheduled = false;
+
+function scheduleRenderRequest(req, evictedItem) {
+  pendingRenderQueue.push({ req, evictedItem });
+  if (!isFrameScheduled) {
+    isFrameScheduled = true;
+    if (typeof requestAnimationFrame !== 'undefined') {
+      requestAnimationFrame(flushRenderQueue);
+    } else {
+      setTimeout(flushRenderQueue, 0);
+    }
+  }
+}
+
+function flushRenderQueue() {
+  isFrameScheduled = false;
+  const batch = pendingRenderQueue;
+  pendingRenderQueue = [];
+
+  if (!elements.requestList || typeof document === 'undefined') return;
+
+  const fragment = document.createDocumentFragment();
+  const filterUrl = (state.filter.url || '').toLowerCase();
+  const filterMethod = state.filter.method || 'ALL';
+
+  batch.forEach(({ req, evictedItem }) => {
+    // 1. Remove evicted row if present in DOM
+    if (evictedItem) {
+      const oldRow = elements.requestList.querySelector(`[data-id="${evictedItem.id}"]`);
+      if (oldRow) {
+        oldRow.remove();
+      }
+    }
+
+    // 2. Check filter match for new request
+    if (req) {
+      const matchesUrl = !filterUrl || (req.url && req.url.toLowerCase().includes(filterUrl));
+      const matchesMethod = filterMethod === 'ALL' || req.method === filterMethod;
+      if (matchesUrl && matchesMethod) {
+        fragment.appendChild(createRowElement(req));
+      }
+    }
+  });
+
+  const hasNewNodes = fragment.children ? fragment.children.length > 0 : (fragment.childNodes && fragment.childNodes.length > 0);
+  if (hasNewNodes) {
+    elements.requestList.appendChild(fragment);
+  }
+
+  // Update visibility of requestList vs emptyState
+  const rows = elements.requestList.querySelectorAll('.request-row');
+  if (rows.length === 0) {
+    elements.requestList.classList.add('hidden');
+    if (elements.emptyState && elements.emptyState.classList) elements.emptyState.classList.remove('hidden');
+  } else {
+    elements.requestList.classList.remove('hidden');
+    if (elements.emptyState && elements.emptyState.classList) elements.emptyState.classList.add('hidden');
+  }
+
+  if (elements.captureCount) {
+    elements.captureCount.textContent = `Captured: ${state.requests.length} / ${state.maxRequests}`;
+  }
+  updateSelectionUI();
+}
+
+function createRowElement(req) {
+  const row = document.createElement('div');
+  row.className = `request-row ${req.id === state.activeRequestId ? 'active' : ''} ${state.selectedIds.has(req.id) ? 'selected' : ''}`;
+  row.dataset.id = req.id;
+
+  const statusClass = req.status >= 500 ? 'status-error' : (req.status >= 400 ? 'status-warning' : (req.status >= 200 ? 'status-success' : ''));
+
+  if (req.timestamp && (new Date() - new Date(req.timestamp) < 1000)) {
+    row.classList.add('new');
+  }
+
+  const escapedUrl = escapeHtml(req.url);
+  row.innerHTML = `
+    <div class="col-check">
+      <input type="checkbox" ${state.selectedIds.has(req.id) ? 'checked' : ''} class="row-checkbox">
+    </div>
+    <div class="col-method method-${req.method} method-badge">${req.method}</div>
+    <div class="col-url" title="${escapedUrl}">${escapedUrl}</div>
+    <div class="col-status ${statusClass}">${req.status || '...'}</div>
+    <div class="col-time">${formatTime(req.time)}</div>
+    <div class="col-size">${formatBytes(req.size)}</div>
+  `;
+
+  return row;
+}
+
 function renderRequestList() {
+  if (!elements.requestList || typeof document === 'undefined') return;
+
+  // Clear any scheduled incremental batch since we are performing a full re-render
+  pendingRenderQueue = [];
+  isFrameScheduled = false;
+
+  const filterUrl = (state.filter.url || '').toLowerCase();
+  const filterMethod = state.filter.method || 'ALL';
+
   const filtered = state.requests.filter(req => {
-    const matchesUrl = req.url.toLowerCase().includes(state.filter.url.toLowerCase());
-    const matchesMethod = state.filter.method === 'ALL' || req.method === state.filter.method;
+    const matchesUrl = !filterUrl || (req.url && req.url.toLowerCase().includes(filterUrl));
+    const matchesMethod = filterMethod === 'ALL' || req.method === filterMethod;
     return matchesUrl && matchesMethod;
   });
 
   if (filtered.length === 0) {
     elements.requestList.classList.add('hidden');
-    elements.emptyState.classList.remove('hidden');
+    if (elements.emptyState && elements.emptyState.classList) elements.emptyState.classList.remove('hidden');
   } else {
     elements.requestList.classList.remove('hidden');
-    elements.emptyState.classList.add('hidden');
+    if (elements.emptyState && elements.emptyState.classList) elements.emptyState.classList.add('hidden');
   }
 
   elements.requestList.innerHTML = '';
+  const fragment = document.createDocumentFragment();
   filtered.forEach(req => {
-    const row = document.createElement('div');
-    row.className = `request-row ${req.id === state.activeRequestId ? 'active' : ''} ${state.selectedIds.has(req.id) ? 'selected' : ''}`;
-    row.dataset.id = req.id;
-
-    const statusClass = req.status >= 500 ? 'status-error' : (req.status >= 400 ? 'status-warning' : (req.status >= 200 ? 'status-success' : ''));
-    
-    row.innerHTML = `
-      <div class="col-check">
-        <input type="checkbox" ${state.selectedIds.has(req.id) ? 'checked' : ''} class="row-checkbox">
-      </div>
-      <div class="col-method method-${req.method} method-badge">${req.method}</div>
-      <div class="col-url" title="${req.url}">${req.url}</div>
-      <div class="col-status ${statusClass}">${req.status || '...'}</div>
-      <div class="col-time">${formatTime(req.time)}</div>
-      <div class="col-size">${formatBytes(req.size)}</div>
-    `;
-
-    // Add new animation if it's recent
-    if (new Date() - new Date(req.timestamp) < 1000) {
-      row.classList.add('new');
-    }
-
-    // Click to select/view
-    row.addEventListener('click', (e) => {
-      if (e.target.type === 'checkbox') return;
-      setActiveRequest(req.id);
-    });
-
-    // Checkbox toggle
-    row.querySelector('.row-checkbox').addEventListener('change', (e) => {
-      toggleSelection(req.id, e.target.checked);
-    });
-
-    elements.requestList.appendChild(row);
+    fragment.appendChild(createRowElement(req));
   });
+  elements.requestList.appendChild(fragment);
 
-  elements.captureCount.textContent = `Captured: ${state.requests.length}`;
+  if (elements.captureCount) {
+    elements.captureCount.textContent = `Captured: ${state.requests.length} / ${state.maxRequests}`;
+  }
   updateSelectionUI();
 }
 
 function setActiveRequest(id) {
   state.activeRequestId = id;
-  elements.detailPanel.classList.remove('hidden');
-  document.querySelectorAll('.request-row').forEach(row => {
-    row.classList.toggle('active', row.dataset.id === id);
-  });
+  if (elements.detailPanel) {
+    elements.detailPanel.classList.remove('hidden');
+  }
+  if (elements.requestList) {
+    elements.requestList.querySelectorAll('.request-row').forEach(row => {
+      row.classList.toggle('active', row.dataset.id === id);
+    });
+  }
   updateDetailView();
 }
 
@@ -532,27 +721,54 @@ function updateDetailView() {
   const req = state.requests.find(r => r.id === state.activeRequestId);
   if (!req) return;
 
+  if (elements.detailBanner) {
+    if (state.activeTab === 'response') {
+      if (req.bodyEvicted) {
+        elements.detailBanner.textContent = '⚠️ Response body was evicted from RAM to preserve performance. Full headers and cURL command remain intact.';
+        elements.detailBanner.className = 'detail-banner warning';
+        elements.detailBanner.classList.remove('hidden');
+      } else if (req.bodyTruncated) {
+        elements.detailBanner.textContent = `ℹ️ Large response payload (> 500KB) was truncated for preview. Total size: ${formatBytes(req.size || (req.responseBody ? req.responseBody.length : 0))}.`;
+        elements.detailBanner.className = 'detail-banner info';
+        elements.detailBanner.classList.remove('hidden');
+      } else {
+        elements.detailBanner.classList.add('hidden');
+      }
+    } else {
+      elements.detailBanner.classList.add('hidden');
+    }
+  }
+
   let content = '';
   switch (state.activeTab) {
     case 'curl':
       content = req.curl;
       break;
     case 'response':
-      try {
-        const parsed = JSON.parse(req.responseBody);
-        content = JSON.stringify(parsed, null, 2);
-      } catch (e) {
-        content = req.responseBody || '[No Response Body]';
+      const body = req.responseBody || '[No Response Body]';
+      if (req.bodyEvicted) {
+        content = body;
+      } else if (body.length > MAX_JSON_PRETTY_SIZE) {
+        content = `[Notice: Payload is ${formatBytes(body.length)}. Formatted JSON indentation skipped to prevent UI freeze.]\n\n` + body;
+      } else {
+        try {
+          const parsed = JSON.parse(body);
+          content = JSON.stringify(parsed, null, 2);
+        } catch (e) {
+          content = body;
+        }
       }
       break;
     case 'headers':
       content = '--- Request Headers ---\n' + 
-                req.requestHeaders.map(h => `${h.name}: ${h.value}`).join('\n') +
+                (req.requestHeaders || []).map(h => `${h.name}: ${h.value}`).join('\n') +
                 '\n\n--- Response Headers ---\n' +
-                req.responseHeaders.map(h => `${h.name}: ${h.value}`).join('\n');
+                (req.responseHeaders || []).map(h => `${h.name}: ${h.value}`).join('\n');
       break;
   }
-  elements.detailView.textContent = content;
+  if (elements.detailView) {
+    elements.detailView.textContent = content;
+  }
 }
 
 function toggleSelection(id, selected) {
@@ -563,21 +779,133 @@ function toggleSelection(id, selected) {
 }
 
 function updateSelectionUI() {
+  if (!elements || !elements.selectedCount) return;
   const count = state.selectedIds.size;
   elements.selectedCount.textContent = count;
-  elements.exportBtn.disabled = count === 0;
+  if (elements.exportBtn) elements.exportBtn.disabled = count === 0;
   
+  if (typeof document === 'undefined') return;
   const visibleCheckboxes = document.querySelectorAll('.row-checkbox');
   const allChecked = visibleCheckboxes.length > 0 && Array.from(visibleCheckboxes).every(cb => cb.checked);
   const someChecked = Array.from(visibleCheckboxes).some(cb => cb.checked);
   
-  elements.selectAllCheck.checked = allChecked;
-  elements.selectAllCheck.indeterminate = someChecked && !allChecked;
+  if (elements.selectAllCheck) {
+    elements.selectAllCheck.checked = allChecked;
+    elements.selectAllCheck.indeterminate = someChecked && !allChecked;
+  }
+}
+
+// --- Network Listener & Ingestion ---
+function captureRequest(entry) {
+  const size = (entry.response && entry.response.content && entry.response.content.size) || 0;
+  const mimeType = (entry.response && entry.response.content && entry.response.content.mimeType) || '';
+
+  // Edge Case: Fast-path for binary content - immediately bypass body retention without calling .getContent()
+  if (isBinaryContentType(mimeType)) {
+    const requestData = {
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      method: entry.request.method,
+      url: entry.request.url,
+      status: entry.response.status,
+      statusText: entry.response.statusText,
+      requestHeaders: entry.request.headers || [],
+      requestCookies: entry.request.cookies || [],
+      requestBody: entry.request.postData,
+      responseHeaders: entry.response.headers || [],
+      responseBody: `[Binary content - ${formatBytes(size)}]`,
+      responseEncoding: '',
+      mimeType: mimeType,
+      size: size,
+      time: entry.time,
+      isBinary: true,
+      bodyEvicted: false,
+      bodyTruncated: false
+    };
+
+    requestData.curl = toCurl(requestData);
+    const evictedItem = addRequestToBuffer(requestData);
+    scheduleRenderRequest(requestData, evictedItem);
+    return requestData;
+  }
+
+  // Text/JSON/API responses: call getContent
+  let capturedRequest = null;
+  entry.getContent((body, encoding) => {
+    let finalBody = body;
+    let bodyTruncated = false;
+
+    const actualSize = size || (body ? body.length : 0);
+    if (actualSize > MAX_PREVIEW_BODY_SIZE || (body && body.length > MAX_PREVIEW_BODY_SIZE)) {
+      const truncated = body ? (' ' + body.substring(0, MAX_PREVIEW_BODY_SIZE)).slice(1) : '';
+      finalBody = truncated + `\n\n[Truncated at 500KB for preview. Total size: ${formatBytes(actualSize)}]`;
+      bodyTruncated = true;
+    } else if (!body && entry.response.status !== 204) {
+      finalBody = '[Empty response]';
+    } else if (entry.response.status === 204) {
+      finalBody = '[204 No Content]';
+    }
+
+    const requestData = {
+      id: generateId(),
+      timestamp: new Date().toISOString(),
+      method: entry.request.method,
+      url: entry.request.url,
+      status: entry.response.status,
+      statusText: entry.response.statusText,
+      requestHeaders: entry.request.headers || [],
+      requestCookies: entry.request.cookies || [],
+      requestBody: entry.request.postData,
+      responseHeaders: entry.response.headers || [],
+      responseBody: finalBody,
+      responseEncoding: encoding,
+      mimeType: mimeType,
+      size: size,
+      time: entry.time,
+      isBinary: false,
+      bodyEvicted: false,
+      bodyTruncated: bodyTruncated
+    };
+
+    requestData.curl = toCurl(requestData);
+    const evictedItem = addRequestToBuffer(requestData);
+    trackAndEvictBody(requestData.id);
+    scheduleRenderRequest(requestData, evictedItem);
+    capturedRequest = requestData;
+  });
+
+  return capturedRequest;
 }
 
 // --- Event Handlers ---
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  // Event Delegation for request list (click row to activate, change checkbox to toggle selection)
+  if (elements.requestList) {
+    elements.requestList.addEventListener('click', (e) => {
+      const row = e.target.closest('.request-row');
+      if (!row) return;
+      if (e.target.classList.contains('row-checkbox') || e.target.type === 'checkbox') return;
+      setActiveRequest(row.dataset.id);
+    });
 
-elements.recordBtn.addEventListener('click', () => {
+    elements.requestList.addEventListener('change', (e) => {
+      if (e.target.classList.contains('row-checkbox') || e.target.type === 'checkbox') {
+        const row = e.target.closest('.request-row');
+        if (row) {
+          toggleSelection(row.dataset.id, e.target.checked);
+          row.classList.toggle('selected', e.target.checked);
+        }
+      }
+    });
+  }
+
+  if (elements.preserveLogCheck) {
+    elements.preserveLogCheck.addEventListener('change', (e) => {
+      state.preserveLog = e.target.checked;
+    });
+  }
+
+  elements.recordBtn.addEventListener('click', () => {
   state.status = 'recording';
   state.startTime = new Date();
   updateRecordingUI();
@@ -594,6 +922,9 @@ elements.stopBtn.addEventListener('click', async () => {
 
 elements.clearBtn.addEventListener('click', () => {
   if (state.requests.length > 0 && confirm('Clear current session?')) {
+    pendingRenderQueue = [];
+    isFrameScheduled = false;
+    bodyLruQueue.length = 0;
     state.requests = [];
     state.selectedIds.clear();
     state.activeRequestId = null;
@@ -624,8 +955,13 @@ elements.historySearch.addEventListener('input', () => {
 elements.clearHistory.addEventListener('click', async () => {
   if (confirm('Delete all history sessions?')) {
     state.history = [];
-    if (typeof chrome !== 'undefined' && chrome.storage) {
-      await chrome.storage.local.set({ sessions: [] });
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ sessions: [] });
+      } catch (e) {
+        console.error("Storage clear failed:", e);
+        showToast("Failed to clear history", "warning");
+      }
     }
     renderHistory();
   }
@@ -697,68 +1033,26 @@ elements.copyBtn.addEventListener('click', () => {
   });
 });
 
-// --- Network Listener ---
-function captureRequest(entry) {
-  // Edge Case: Check for large responses first to avoid memory issues
-  const size = entry.response.content.size || 0;
-  const MAX_SIZE = 5 * 1024 * 1024; // 5MB
-
-  entry.getContent((body, encoding) => {
-    let finalBody = body;
-    let note = '';
-
-    // Edge Case: Binary Content
-    const mimeType = entry.response.content.mimeType || '';
-    const isBinary = mimeType.startsWith('image/') || 
-                     mimeType.startsWith('video/') || 
-                     mimeType.startsWith('audio/') || 
-                     mimeType === 'application/pdf' ||
-                     mimeType === 'application/octet-stream';
-
-    if (isBinary) {
-      finalBody = `[Binary content - ${formatBytes(size)}]`;
-    } else if (size > MAX_SIZE) {
-      // Edge Case: Large Response
-      finalBody = (body || '').substring(0, MAX_SIZE) + `\n\n[Truncated at 5MB, original: ${formatBytes(size)}]`;
-    } else if (!body && entry.response.status !== 204) {
-      // Edge Case: Empty Body (not 204)
-      finalBody = '[Empty response]';
-    } else if (entry.response.status === 204) {
-      finalBody = '[204 No Content]';
-    }
-
-    const requestData = {
-      id: generateId(),
-      timestamp: new Date().toISOString(),
-      method: entry.request.method,
-      url: entry.request.url,
-      status: entry.response.status,
-      statusText: entry.response.statusText,
-      requestHeaders: entry.request.headers,
-      requestCookies: entry.request.cookies,
-      requestBody: entry.request.postData,
-      responseHeaders: entry.response.headers,
-      responseBody: finalBody,
-      responseEncoding: encoding,
-      mimeType: mimeType,
-      size: size,
-      time: entry.time
-    };
-
-    requestData.curl = toCurl(requestData);
-    state.requests.push(requestData);
-    
-    // Performance: If list is too big, maybe we should warn or limit?
-    // For now just render.
-    renderRequestList();
-  });
-}
-
 if (typeof chrome !== 'undefined' && chrome.devtools && chrome.devtools.network) {
   chrome.devtools.network.onRequestFinished.addListener((entry) => {
     if (state.status !== 'recording') return;
     if (!isXhrOrFetch(entry)) return;
     captureRequest(entry);
+  });
+
+  chrome.devtools.network.onNavigated.addListener((url) => {
+    if (!state.preserveLog && state.status === 'recording') {
+      pendingRenderQueue = [];
+      isFrameScheduled = false;
+      bodyLruQueue.length = 0;
+      state.requests = [];
+      state.selectedIds.clear();
+      state.activeRequestId = null;
+      if (elements.detailPanel) {
+        elements.detailPanel.classList.add('hidden');
+      }
+      renderRequestList();
+    }
   });
 }
 
@@ -793,4 +1087,51 @@ renderRequestList();
 loadHistory();
 
 console.log("cURL Saver UI initialized");
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    state,
+    elements,
+    addRequestToBuffer,
+    trackAndEvictBody,
+    bodyLruQueue,
+    MAX_PREVIEW_BODY_SIZE,
+    MAX_BODY_CACHE_COUNT,
+    MAX_HISTORY_SESSIONS,
+    isBinaryContentType,
+    captureRequest,
+    scheduleRenderRequest,
+    flushRenderQueue,
+    createRowElement,
+    escapeHtml,
+    renderRequestList,
+    setActiveRequest,
+    updateDetailView,
+    toggleSelection,
+    updateSelectionUI,
+    toCurl,
+    formatBytes,
+    formatTime,
+    formatTimestamp,
+    saveSessionToHistory,
+    loadHistory,
+    renderHistory,
+    deleteSession,
+    restoreSession,
+    showToast,
+    MAX_JSON_PRETTY_SIZE,
+    exportSelectedRequests,
+    downloadBlob,
+    formatRequestFile,
+    generateFileName,
+    generateSessionInfo,
+    cleanUrlPath,
+    updateProgress,
+    get pendingRenderQueue() { return pendingRenderQueue; },
+    get isFrameScheduled() { return isFrameScheduled; },
+    resetRenderQueue: () => { pendingRenderQueue = []; isFrameScheduled = false; },
+    resetBodyLru: () => { bodyLruQueue.length = 0; }
+  };
+}
 
