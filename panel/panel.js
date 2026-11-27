@@ -3,9 +3,14 @@
  * Phase 03: Panel UI
  */
 
+// --- Memory Limits ---
+const MAX_BODY_CHARS = 5 * 1024 * 1024;         // Per response body; longer bodies are truncated
+const MAX_REQUESTS = 1000;                       // Oldest requests are dropped beyond this
+const MAX_TOTAL_BODY_CHARS = 100 * 1024 * 1024;  // Total response bodies kept in memory
+
 // --- State Management ---
 const state = {
-  status: 'recording', // 'idle', 'recording', 'exporting'
+  status: 'recording', // 'idle', 'recording', 'exporting' — panel starts recording on open
   requests: [],        // Captured requestData objects
   selectedIds: new Set(),
   activeRequestId: null,
@@ -14,7 +19,10 @@ const state = {
     url: '',
     method: 'ALL'
   },
-  history: [],         // Sessions loaded from storage
+  history: [],         // Lightweight session index loaded from storage
+  sessionId: generateId(), // History entry the current list is saved to (updated in place)
+  totalBodyChars: 0,   // Sum of responseBody lengths in state.requests
+  limitWarned: false,
   startTime: new Date()
 };
 
@@ -278,8 +286,8 @@ async function exportSelectedRequests() {
     
     showToast(`Exported ${selected.length} requests successfully`, "success");
     
-    // Save to history automatically after export
-    await saveSessionToHistory(state.requests);
+    // Save to history automatically after export (updates the same entry, no duplicates)
+    await saveSessionToHistory();
     
   } catch (err) {
     console.error("Export failed:", err);
@@ -331,116 +339,289 @@ function isXhrOrFetch(entry) {
 }
 
 // --- History Logic ---
+// Storage layout (chrome.storage.local, 10MB quota):
+//   sessionIndex   -> [{ id, date, startTime, endTime, requestCount, firstUrl }]  small, read on open
+//   session:<id>   -> { id, requests: [...] }                                     read only on Restore/search
+// The old format (one big `sessions` array) is migrated on first load.
 
-async function saveSessionToHistory(sessionData) {
-  if (sessionData.length === 0) return;
+const MAX_SESSIONS = 50;
+const INDEX_KEY = 'sessionIndex';
+const LEGACY_KEY = 'sessions';
+const sessionKey = (id) => `session:${id}`;
+const hasStorage = typeof chrome !== 'undefined' && !!chrome.storage;
 
-  try {
-    const { sessions = [] } = await chrome.storage.local.get('sessions');
-    
-    const startTime = sessionData[0].timestamp;
-    const endTime = sessionData[sessionData.length - 1].timestamp;
+const urlCache = new Map(); // session id -> lowercased URLs, filled lazily for history search
+let historyRenderToken = 0;
 
-    const session = {
-      id: generateId(),
-      date: new Date().toISOString(),
-      startTime: startTime,
-      endTime: endTime,
-      requestCount: sessionData.length,
-      requests: sessionData.map(r => ({
-        id: r.id,
-        method: r.method,
-        url: r.url,
-        status: r.status,
-        timestamp: r.timestamp,
-        curl: r.curl,
-        size: r.size,
-        responseHeaders: r.responseHeaders,
-        requestHeaders: r.requestHeaders
-        // Note: responseBody is excluded to save chrome.storage space
-      }))
-    };
-
-    sessions.unshift(session);
-    if (sessions.length > 50) sessions.length = 50;
-    
-    await chrome.storage.local.set({ sessions });
-    state.history = sessions;
-  } catch (e) {
-    console.error("Failed to save history:", e);
-  }
+// Run storage read-modify-write tasks one at a time, so two saves can't overwrite each other.
+let storageQueue = Promise.resolve();
+function runExclusive(task) {
+  const run = storageQueue.then(task, task);
+  storageQueue = run.catch(() => {});
+  return run;
 }
 
-async function loadHistory() {
-  try {
-    if (typeof chrome !== 'undefined' && chrome.storage) {
-      const { sessions = [] } = await chrome.storage.local.get('sessions');
-      state.history = sessions;
-      renderHistory();
+function isQuotaError(e) {
+  return /quota/i.test((e && e.message) || '');
+}
+
+function toStoredRequest(r) {
+  return {
+    id: r.id,
+    method: r.method,
+    url: r.url,
+    status: r.status,
+    statusText: r.statusText,
+    timestamp: r.timestamp,
+    time: r.time,
+    size: r.size,
+    requestHeaders: r.requestHeaders,
+    requestBody: r.requestBody || null,
+    responseHeaders: r.responseHeaders
+    // curl is NOT stored: it duplicates headers + body and is rebuilt with toCurl() on restore.
+    // responseBody is NOT stored: too large for chrome.storage.
+  };
+}
+
+function buildIndexEntry(id, requests) {
+  return {
+    id,
+    date: new Date().toISOString(),
+    startTime: requests[0]?.timestamp,
+    endTime: requests[requests.length - 1]?.timestamp,
+    requestCount: requests.length,
+    firstUrl: requests[0]?.url || ''
+  };
+}
+
+async function readIndex() {
+  const { [INDEX_KEY]: index = [] } = await chrome.storage.local.get(INDEX_KEY);
+  return index;
+}
+
+/**
+ * Saves the current request list to history. The list keeps one history entry
+ * (state.sessionId) that is overwritten on every save, so Stop + Export no longer
+ * create duplicate sessions.
+ */
+function saveSessionToHistory() {
+  if (!hasStorage || state.requests.length === 0) return Promise.resolve();
+
+  // Snapshot now, the list may keep changing while the save waits in the queue.
+  const id = state.sessionId;
+  const requests = state.requests.map(toStoredRequest);
+
+  return runExclusive(async () => {
+    try {
+      const stored = await readIndex();
+      const index = [buildIndexEntry(id, requests), ...stored.filter(s => s.id !== id)];
+      const overflow = index.splice(MAX_SESSIONS);
+      if (overflow.length > 0) {
+        await chrome.storage.local.remove(overflow.map(s => sessionKey(s.id)));
+      }
+
+      // If the quota is full, drop the oldest sessions (never the current one) until it fits.
+      let droppedForQuota = 0;
+      for (;;) {
+        try {
+          await chrome.storage.local.set({
+            [sessionKey(id)]: { id, requests },
+            [INDEX_KEY]: index
+          });
+          break;
+        } catch (e) {
+          if (!isQuotaError(e) || index.length <= 1) throw e;
+          const oldest = index.pop();
+          await chrome.storage.local.remove(sessionKey(oldest.id));
+          urlCache.delete(oldest.id);
+          droppedForQuota++;
+        }
+      }
+
+      urlCache.delete(id);
+      state.history = index;
+      if (droppedForQuota > 0) {
+        showToast(`History storage full: removed ${droppedForQuota} oldest session(s)`, 'warning');
+      }
+    } catch (e) {
+      console.error("Failed to save history:", e);
+      showToast(isQuotaError(e)
+        ? 'History not saved: this session is too large for browser storage'
+        : 'History not saved: ' + e.message, 'error');
     }
+  });
+}
+
+async function migrateLegacySessions(legacy, index) {
+  const items = {};
+  const entries = [];
+  for (const s of legacy) {
+    if (!s || !s.id || !Array.isArray(s.requests) || s.requests.length === 0) continue;
+    items[sessionKey(s.id)] = { id: s.id, requests: s.requests };
+    entries.push({ ...buildIndexEntry(s.id, s.requests), date: s.date });
+  }
+  const newIndex = index.concat(entries);
+
+  // Remove the old blob first so the copy fits in the quota; put it back if the write fails.
+  await chrome.storage.local.remove(LEGACY_KEY);
+  try {
+    await chrome.storage.local.set({ ...items, [INDEX_KEY]: newIndex });
   } catch (e) {
-    console.error("Failed to load history:", e);
+    await chrome.storage.local.set({ [LEGACY_KEY]: legacy });
+    throw e;
+  }
+  return newIndex;
+}
+
+function loadHistory() {
+  if (!hasStorage) return Promise.resolve();
+  return runExclusive(async () => {
+    try {
+      const data = await chrome.storage.local.get([INDEX_KEY, LEGACY_KEY]);
+      let index = data[INDEX_KEY] || [];
+      if (Array.isArray(data[LEGACY_KEY])) {
+        index = await migrateLegacySessions(data[LEGACY_KEY], index);
+      }
+      state.history = index;
+    } catch (e) {
+      console.error("Failed to load history:", e);
+    }
+  }).then(renderHistory);
+}
+
+// Loads each session's URLs once, only when the user actually searches history.
+async function ensureUrlCache() {
+  const missing = state.history.filter(s => !urlCache.has(s.id));
+  if (!hasStorage || missing.length === 0) return;
+  const data = await chrome.storage.local.get(missing.map(s => sessionKey(s.id)));
+  for (const s of missing) {
+    const stored = data[sessionKey(s.id)];
+    const urls = stored ? stored.requests.map(r => r.url.toLowerCase()) : [];
+    urlCache.set(s.id, [...new Set(urls)]);
   }
 }
 
-function renderHistory() {
-  const searchTerm = elements.historySearch.value.toLowerCase();
-  const filtered = state.history.filter(s => 
-    s.requests.some(r => r.url.toLowerCase().includes(searchTerm)) ||
-    s.date.includes(searchTerm)
-  );
+function createHistoryItem(session) {
+  const item = document.createElement('div');
+  item.className = 'history-item';
+  item.innerHTML = `
+    <div class="history-item-info">
+      <div class="history-item-url"></div>
+      <div class="history-item-meta">
+        <span class="history-item-date"></span>
+        <span class="history-item-count"></span>
+      </div>
+    </div>
+    <div class="history-item-actions">
+      <button class="btn btn-sm btn-primary restore-btn">Restore</button>
+      <button class="btn btn-sm delete-btn">Delete</button>
+    </div>
+  `;
+  // textContent: URLs come from the inspected page and must not be parsed as HTML
+  item.querySelector('.history-item-url').textContent =
+    `${session.firstUrl ? session.firstUrl.substring(0, 80) : 'Empty Session'}...`;
+  item.querySelector('.history-item-date').textContent = `📅 ${formatFullDate(session.date)}`;
+  item.querySelector('.history-item-count').textContent = `📦 ${session.requestCount} requests`;
 
-  elements.historyList.innerHTML = '';
-  
+  item.querySelector('.restore-btn').addEventListener('click', () => {
+    restoreSession(session);
+    elements.historyOverlay.classList.add('hidden');
+  });
+
+  item.querySelector('.delete-btn').addEventListener('click', async (e) => {
+    e.stopPropagation();
+    await deleteSession(session.id);
+  });
+  return item;
+}
+
+async function renderHistory() {
+  const token = ++historyRenderToken;
+  const searchTerm = elements.historySearch.value.toLowerCase();
+  let filtered = state.history;
+
+  if (searchTerm) {
+    try {
+      await ensureUrlCache();
+    } catch (e) {
+      console.error("Failed to load history for search:", e);
+    }
+    if (token !== historyRenderToken) return; // a newer render started while loading
+    filtered = filtered.filter(s =>
+      (urlCache.get(s.id) || []).some(url => url.includes(searchTerm)) ||
+      s.date.includes(searchTerm)
+    );
+  }
+
   if (filtered.length === 0) {
     elements.historyList.innerHTML = '<div class="empty-state">No history sessions found</div>';
     return;
   }
 
-  filtered.forEach(session => {
-    const item = document.createElement('div');
-    item.className = 'history-item';
-    
-    item.innerHTML = `
-      <div class="history-item-info">
-        <div class="history-item-url">${session.requests[0]?.url.substring(0, 80) || 'Empty Session'}...</div>
-        <div class="history-item-meta">
-          <span>📅 ${formatFullDate(session.date)}</span>
-          <span>📦 ${session.requestCount} requests</span>
-        </div>
-      </div>
-      <div class="history-item-actions">
-        <button class="btn btn-sm btn-primary restore-btn">Restore</button>
-        <button class="btn btn-sm delete-btn">Delete</button>
-      </div>
-    `;
-
-    item.querySelector('.restore-btn').addEventListener('click', () => {
-      restoreSession(session);
-      elements.historyOverlay.classList.add('hidden');
-    });
-
-    item.querySelector('.delete-btn').addEventListener('click', async (e) => {
-      e.stopPropagation();
-      await deleteSession(session.id);
-    });
-
-    elements.historyList.appendChild(item);
-  });
+  const fragment = document.createDocumentFragment();
+  filtered.forEach(session => fragment.appendChild(createHistoryItem(session)));
+  elements.historyList.replaceChildren(fragment);
 }
 
-async function deleteSession(id) {
-  state.history = state.history.filter(s => s.id !== id);
-  if (typeof chrome !== 'undefined' && chrome.storage) {
-    await chrome.storage.local.set({ sessions: state.history });
+function deleteSession(id) {
+  return runExclusive(async () => {
+    try {
+      urlCache.delete(id);
+      if (!hasStorage) {
+        state.history = state.history.filter(s => s.id !== id);
+        return;
+      }
+      const index = (await readIndex()).filter(s => s.id !== id);
+      await chrome.storage.local.remove(sessionKey(id));
+      await chrome.storage.local.set({ [INDEX_KEY]: index });
+      state.history = index;
+    } catch (e) {
+      console.error("Failed to delete session:", e);
+      showToast('Delete failed: ' + e.message, 'error');
+    }
+  }).then(renderHistory);
+}
+
+function clearAllHistory() {
+  return runExclusive(async () => {
+    try {
+      state.history = [];
+      urlCache.clear();
+      if (!hasStorage) return;
+      // get(null) also catches orphaned session keys left by an interrupted save.
+      const all = await chrome.storage.local.get(null);
+      const keys = Object.keys(all).filter(k =>
+        k === INDEX_KEY || k === LEGACY_KEY || k.startsWith('session:'));
+      await chrome.storage.local.remove(keys);
+    } catch (e) {
+      console.error("Failed to clear history:", e);
+      showToast('Clear history failed: ' + e.message, 'error');
+    }
+  }).then(renderHistory);
+}
+
+async function restoreSession(session) {
+  let requests = [];
+  if (hasStorage) {
+    try {
+      const key = sessionKey(session.id);
+      const data = await chrome.storage.local.get(key);
+      requests = data[key]?.requests || [];
+    } catch (e) {
+      console.error("Failed to restore session:", e);
+      showToast('Restore failed: ' + e.message, 'error');
+      return;
+    }
   }
-  renderHistory();
-}
 
-function restoreSession(session) {
-  state.requests = session.requests;
+  // Sessions saved by the old format still carry `curl`; new ones rebuild it.
+  state.requests = requests.map(r => ({ ...r, curl: r.curl || toCurl(r) }));
   state.selectedIds = new Set(state.requests.map(r => r.id));
+  state.sessionId = session.id; // saving again updates this entry instead of copying it
+  state.totalBodyChars = 0;     // restored requests have no response bodies
+  state.limitWarned = false;
   state.status = 'idle';
+  closeDetailPanel();
   updateRecordingUI();
   renderRequestList();
 }
@@ -461,70 +642,128 @@ function updateRecordingUI() {
   }
 }
 
-function renderRequestList() {
-  const filtered = state.requests.filter(req => {
-    const matchesUrl = req.url.toLowerCase().includes(state.filter.url.toLowerCase());
-    const matchesMethod = state.filter.method === 'ALL' || req.method === state.filter.method;
-    return matchesUrl && matchesMethod;
-  });
+// --- Request List Rendering ---
+// New requests are appended as single rows (batched once per frame) instead of
+// rebuilding the whole list, which made capturing N requests cost O(N²) DOM work.
 
-  if (filtered.length === 0) {
-    elements.requestList.classList.add('hidden');
-    elements.emptyState.classList.remove('hidden');
-  } else {
-    elements.requestList.classList.remove('hidden');
-    elements.emptyState.classList.add('hidden');
-  }
+const rowById = new Map(); // request id -> row element currently in the DOM
+let pendingRows = [];
+let renderScheduled = false;
 
-  elements.requestList.innerHTML = '';
-  filtered.forEach(req => {
-    const row = document.createElement('div');
-    row.className = `request-row ${req.id === state.activeRequestId ? 'active' : ''} ${state.selectedIds.has(req.id) ? 'selected' : ''}`;
-    row.dataset.id = req.id;
+function matchesFilter(req) {
+  const term = state.filter.url.toLowerCase();
+  const matchesUrl = !term || req.url.toLowerCase().includes(term);
+  const matchesMethod = state.filter.method === 'ALL' || req.method === state.filter.method;
+  return matchesUrl && matchesMethod;
+}
 
-    const statusClass = req.status >= 500 ? 'status-error' : (req.status >= 400 ? 'status-warning' : (req.status >= 200 ? 'status-success' : ''));
-    
-    row.innerHTML = `
-      <div class="col-check">
-        <input type="checkbox" ${state.selectedIds.has(req.id) ? 'checked' : ''} class="row-checkbox">
-      </div>
-      <div class="col-method method-${req.method} method-badge">${req.method}</div>
-      <div class="col-url" title="${req.url}">${req.url}</div>
-      <div class="col-status ${statusClass}">${req.status || '...'}</div>
-      <div class="col-time">${formatTime(req.time)}</div>
-      <div class="col-size">${formatBytes(req.size)}</div>
-    `;
+function getStatusClass(status) {
+  if (status >= 500) return 'status-error';
+  if (status >= 400) return 'status-warning';
+  if (status >= 200) return 'status-success';
+  return '';
+}
 
-    // Add new animation if it's recent
-    if (new Date() - new Date(req.timestamp) < 1000) {
-      row.classList.add('new');
-    }
+function createCell(className, text) {
+  const cell = document.createElement('div');
+  cell.className = className;
+  cell.textContent = text; // textContent: URLs come from the inspected page
+  return cell;
+}
 
-    // Click to select/view
-    row.addEventListener('click', (e) => {
-      if (e.target.type === 'checkbox') return;
-      setActiveRequest(req.id);
-    });
+function createRow(req) {
+  const selected = state.selectedIds.has(req.id);
+  const row = document.createElement('div');
+  row.className = 'request-row';
+  if (req.id === state.activeRequestId) row.classList.add('active');
+  if (selected) row.classList.add('selected');
+  row.dataset.id = req.id;
 
-    // Checkbox toggle
-    row.querySelector('.row-checkbox').addEventListener('change', (e) => {
-      toggleSelection(req.id, e.target.checked);
-    });
+  const checkCell = document.createElement('div');
+  checkCell.className = 'col-check';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.className = 'row-checkbox';
+  checkbox.checked = selected;
+  checkCell.appendChild(checkbox);
 
-    elements.requestList.appendChild(row);
-  });
+  const urlCell = createCell('col-url', req.url);
+  urlCell.title = req.url;
 
+  row.append(
+    checkCell,
+    createCell(`col-method method-${req.method} method-badge`, req.method),
+    urlCell,
+    createCell(`col-status ${getStatusClass(req.status)}`, req.status || '...'),
+    createCell('col-time', formatTime(req.time)),
+    createCell('col-size', formatBytes(req.size))
+  );
+  return row;
+}
+
+function updateListChrome() {
+  const hasRows = rowById.size > 0;
+  elements.requestList.classList.toggle('hidden', !hasRows);
+  elements.emptyState.classList.toggle('hidden', hasRows);
   elements.captureCount.textContent = `Captured: ${state.requests.length}`;
   updateSelectionUI();
 }
 
+// Full rebuild — only when the whole list changes (filter, clear, restore).
+function renderRequestList() {
+  pendingRows = [];
+  rowById.clear();
+  const fragment = document.createDocumentFragment();
+  for (const req of state.requests) {
+    if (!matchesFilter(req)) continue;
+    const row = createRow(req);
+    rowById.set(req.id, row);
+    fragment.appendChild(row);
+  }
+  elements.requestList.replaceChildren(fragment);
+  updateListChrome();
+}
+
+// Incremental — queue a newly captured request; all queued rows are added in one frame.
+function queueRow(req) {
+  pendingRows.push(req);
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(flushPendingRows);
+}
+
+function flushPendingRows() {
+  renderScheduled = false;
+  if (pendingRows.length === 0) return;
+  const batch = pendingRows;
+  pendingRows = [];
+  const fragment = document.createDocumentFragment();
+  for (const req of batch) {
+    if (req.evicted || !matchesFilter(req)) continue;
+    const row = createRow(req);
+    row.classList.add('new'); // slide-in plays once, only for rows that are really new
+    rowById.set(req.id, row);
+    fragment.appendChild(row);
+  }
+  elements.requestList.appendChild(fragment);
+  updateListChrome();
+}
+
 function setActiveRequest(id) {
+  const prevRow = rowById.get(state.activeRequestId);
+  if (prevRow) prevRow.classList.remove('active');
   state.activeRequestId = id;
+  const row = rowById.get(id);
+  if (row) row.classList.add('active');
   elements.detailPanel.classList.remove('hidden');
-  document.querySelectorAll('.request-row').forEach(row => {
-    row.classList.toggle('active', row.dataset.id === id);
-  });
   updateDetailView();
+}
+
+function closeDetailPanel() {
+  const row = rowById.get(state.activeRequestId);
+  if (row) row.classList.remove('active');
+  state.activeRequestId = null;
+  elements.detailPanel.classList.add('hidden');
 }
 
 function updateDetailView() {
@@ -567,39 +806,62 @@ function updateSelectionUI() {
   elements.selectedCount.textContent = count;
   elements.exportBtn.disabled = count === 0;
   
-  const visibleCheckboxes = document.querySelectorAll('.row-checkbox');
-  const allChecked = visibleCheckboxes.length > 0 && Array.from(visibleCheckboxes).every(cb => cb.checked);
-  const someChecked = Array.from(visibleCheckboxes).some(cb => cb.checked);
-  
+  // Computed from state instead of querying every checkbox in the DOM
+  let visibleSelected = 0;
+  for (const id of rowById.keys()) {
+    if (state.selectedIds.has(id)) visibleSelected++;
+  }
+  const allChecked = rowById.size > 0 && visibleSelected === rowById.size;
+
   elements.selectAllCheck.checked = allChecked;
-  elements.selectAllCheck.indeterminate = someChecked && !allChecked;
+  elements.selectAllCheck.indeterminate = visibleSelected > 0 && !allChecked;
 }
 
 // --- Event Handlers ---
 
-elements.recordBtn.addEventListener('click', () => {
+function startRecording() {
+  if (state.status === 'recording') return;
   state.status = 'recording';
   state.startTime = new Date();
   updateRecordingUI();
-});
+}
 
-elements.stopBtn.addEventListener('click', async () => {
+async function stopRecording() {
+  if (state.status !== 'recording') return;
   state.status = 'idle';
   updateRecordingUI();
-  // Auto-save session current state on stop
-  if (state.requests.length > 0) {
-    await saveSessionToHistory(state.requests);
-  }
-});
+  // Auto-save session current state on stop (button and Ctrl+S alike)
+  await saveSessionToHistory();
+}
+
+elements.recordBtn.addEventListener('click', startRecording);
+elements.stopBtn.addEventListener('click', stopRecording);
 
 elements.clearBtn.addEventListener('click', () => {
   if (state.requests.length > 0 && confirm('Clear current session?')) {
     state.requests = [];
     state.selectedIds.clear();
-    state.activeRequestId = null;
-    elements.detailPanel.classList.add('hidden');
+    state.totalBodyChars = 0;
+    state.limitWarned = false;
+    state.sessionId = generateId(); // next save starts a new history entry
+    closeDetailPanel();
     renderRequestList();
   }
+});
+
+// One listener for all rows instead of two per row
+elements.requestList.addEventListener('click', (e) => {
+  if (e.target.classList.contains('row-checkbox')) return;
+  const row = e.target.closest('.request-row');
+  if (row) setActiveRequest(row.dataset.id);
+});
+
+elements.requestList.addEventListener('change', (e) => {
+  if (!e.target.classList.contains('row-checkbox')) return;
+  const row = e.target.closest('.request-row');
+  if (!row) return;
+  row.classList.toggle('selected', e.target.checked);
+  toggleSelection(row.dataset.id, e.target.checked);
 });
 
 elements.exportBtn.addEventListener('click', async () => {
@@ -623,11 +885,7 @@ elements.historySearch.addEventListener('input', () => {
 
 elements.clearHistory.addEventListener('click', async () => {
   if (confirm('Delete all history sessions?')) {
-    state.history = [];
-    if (typeof chrome !== 'undefined' && chrome.storage) {
-      await chrome.storage.local.set({ sessions: [] });
-    }
-    renderHistory();
+    await clearAllHistory();
   }
 });
 
@@ -643,21 +901,14 @@ elements.methodFilter.addEventListener('change', (e) => {
 
 elements.selectAllCheck.addEventListener('change', (e) => {
   const checked = e.target.checked;
-  const visibleRows = document.querySelectorAll('.request-row');
-  visibleRows.forEach(row => {
-    const id = row.dataset.id;
-    const cb = row.querySelector('.row-checkbox');
-    if (cb) {
-      cb.checked = checked;
-      if (checked) state.selectedIds.add(id);
-      else state.selectedIds.delete(id);
-    }
-  });
-  updateSelectionUI();
-  // Visual update for rows
-  visibleRows.forEach(row => {
+  flushPendingRows(); // include rows captured this frame that aren't drawn yet
+  for (const [id, row] of rowById) {
+    row.querySelector('.row-checkbox').checked = checked;
     row.classList.toggle('selected', checked);
-  });
+    if (checked) state.selectedIds.add(id);
+    else state.selectedIds.delete(id);
+  }
+  updateSelectionUI();
 });
 
 elements.tabBtns.forEach(btn => {
@@ -669,11 +920,7 @@ elements.tabBtns.forEach(btn => {
   });
 });
 
-elements.closeDetail.addEventListener('click', () => {
-  state.activeRequestId = null;
-  elements.detailPanel.classList.add('hidden');
-  document.querySelectorAll('.request-row').forEach(row => row.classList.remove('active'));
-});
+elements.closeDetail.addEventListener('click', closeDetailPanel);
 
 elements.copyBtn.addEventListener('click', () => {
   const text = elements.detailView.textContent;
@@ -698,59 +945,99 @@ elements.copyBtn.addEventListener('click', () => {
 });
 
 // --- Network Listener ---
+
+function isBinaryMime(mimeType) {
+  return mimeType.startsWith('image/') ||
+         mimeType.startsWith('video/') ||
+         mimeType.startsWith('audio/') ||
+         mimeType === 'application/pdf' ||
+         mimeType === 'application/octet-stream';
+}
+
+/**
+ * Returns an independent copy of `str`. V8's substring() returns a "sliced string"
+ * that keeps the whole original alive, so truncating a 50MB body would still hold 50MB.
+ */
+function detachString(str) {
+  return new TextDecoder().decode(new TextEncoder().encode(str));
+}
+
+function bodyLength(req) {
+  return typeof req.responseBody === 'string' ? req.responseBody.length : 0;
+}
+
+// Drops the oldest requests once the count or total body size goes over the limits.
+function enforceMemoryLimits() {
+  let dropped = 0;
+  while (state.requests.length > MAX_REQUESTS ||
+         (state.totalBodyChars > MAX_TOTAL_BODY_CHARS && state.requests.length > 1)) {
+    const old = state.requests.shift();
+    old.evicted = true; // may still be waiting in pendingRows
+    state.totalBodyChars -= bodyLength(old);
+    state.selectedIds.delete(old.id);
+    if (state.activeRequestId === old.id) closeDetailPanel();
+    const row = rowById.get(old.id);
+    if (row) {
+      row.remove();
+      rowById.delete(old.id);
+    }
+    dropped++;
+  }
+  if (dropped > 0 && !state.limitWarned) {
+    state.limitWarned = true;
+    showToast(`Memory limit reached: oldest requests are being dropped (keeping up to ${MAX_REQUESTS})`, 'warning');
+  }
+}
+
+function addCapturedRequest(entry, responseBody, encoding) {
+  const requestData = {
+    id: generateId(),
+    timestamp: new Date().toISOString(),
+    method: entry.request.method,
+    url: entry.request.url,
+    status: entry.response.status,
+    statusText: entry.response.statusText,
+    requestHeaders: entry.request.headers,
+    requestBody: entry.request.postData,
+    responseHeaders: entry.response.headers,
+    responseBody: responseBody,
+    responseEncoding: encoding,
+    mimeType: entry.response.content.mimeType || '',
+    size: entry.response.content.size || 0,
+    time: entry.time
+  };
+  requestData.curl = toCurl(requestData);
+
+  state.requests.push(requestData);
+  state.totalBodyChars += bodyLength(requestData);
+  enforceMemoryLimits();
+  queueRow(requestData);
+}
+
 function captureRequest(entry) {
-  // Edge Case: Check for large responses first to avoid memory issues
   const size = entry.response.content.size || 0;
-  const MAX_SIZE = 5 * 1024 * 1024; // 5MB
+  const mimeType = entry.response.content.mimeType || '';
+
+  // Binary content: decide BEFORE getContent(), so the body is never transferred into the panel.
+  if (isBinaryMime(mimeType)) {
+    addCapturedRequest(entry, `[Binary content - ${formatBytes(size)}]`, undefined);
+    return;
+  }
 
   entry.getContent((body, encoding) => {
     let finalBody = body;
-    let note = '';
 
-    // Edge Case: Binary Content
-    const mimeType = entry.response.content.mimeType || '';
-    const isBinary = mimeType.startsWith('image/') || 
-                     mimeType.startsWith('video/') || 
-                     mimeType.startsWith('audio/') || 
-                     mimeType === 'application/pdf' ||
-                     mimeType === 'application/octet-stream';
-
-    if (isBinary) {
-      finalBody = `[Binary content - ${formatBytes(size)}]`;
-    } else if (size > MAX_SIZE) {
-      // Edge Case: Large Response
-      finalBody = (body || '').substring(0, MAX_SIZE) + `\n\n[Truncated at 5MB, original: ${formatBytes(size)}]`;
-    } else if (!body && entry.response.status !== 204) {
-      // Edge Case: Empty Body (not 204)
-      finalBody = '[Empty response]';
-    } else if (entry.response.status === 204) {
+    if (entry.response.status === 204) {
       finalBody = '[204 No Content]';
+    } else if (!body) {
+      finalBody = '[Empty response]';
+    } else if (body.length > MAX_BODY_CHARS) {
+      // Check the real length too: content.size can be 0 or unknown.
+      finalBody = detachString(body.substring(0, MAX_BODY_CHARS)) +
+        `\n\n[Truncated at 5MB, original: ${formatBytes(Math.max(size, body.length))}]`;
     }
 
-    const requestData = {
-      id: generateId(),
-      timestamp: new Date().toISOString(),
-      method: entry.request.method,
-      url: entry.request.url,
-      status: entry.response.status,
-      statusText: entry.response.statusText,
-      requestHeaders: entry.request.headers,
-      requestCookies: entry.request.cookies,
-      requestBody: entry.request.postData,
-      responseHeaders: entry.response.headers,
-      responseBody: finalBody,
-      responseEncoding: encoding,
-      mimeType: mimeType,
-      size: size,
-      time: entry.time
-    };
-
-    requestData.curl = toCurl(requestData);
-    state.requests.push(requestData);
-    
-    // Performance: If list is too big, maybe we should warn or limit?
-    // For now just render.
-    renderRequestList();
+    addCapturedRequest(entry, finalBody, encoding);
   });
 }
 
@@ -769,12 +1056,10 @@ window.addEventListener('keydown', (e) => {
 
   if (modifier && e.key.toLowerCase() === 'r') {
     e.preventDefault();
-    state.status = 'recording';
-    updateRecordingUI();
+    startRecording();
   } else if (modifier && e.key.toLowerCase() === 's') {
     e.preventDefault();
-    state.status = 'idle';
-    updateRecordingUI();
+    stopRecording();
   } else if (modifier && e.key.toLowerCase() === 'a') {
     e.preventDefault();
     elements.selectAllCheck.click();
