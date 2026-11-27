@@ -310,6 +310,18 @@ body {
   gap: var(--spacing-sm);
 }
 
+.detail-truncated {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-md);
+  font-size: 11px;
+  color: var(--color-warning);
+  background-color: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border-color);
+}
+
 .detail-content {
   flex: 1;
   padding: var(--spacing-md);

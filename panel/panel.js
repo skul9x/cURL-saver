@@ -7,10 +7,13 @@
 const MAX_BODY_CHARS = 5 * 1024 * 1024;         // Per response body; longer bodies are truncated
 const MAX_REQUESTS = 1000;                       // Oldest requests are dropped beyond this
 const MAX_TOTAL_BODY_CHARS = 100 * 1024 * 1024;  // Total response bodies kept in memory
+const MAX_DETAIL_CHARS = 200 * 1024;             // Detail view shows this much until "Show full"
+const PRETTY_CACHE_MAX_CHARS = 20 * 1024 * 1024; // Formatted bodies kept for re-viewing
 
 // --- State Management ---
 const state = {
-  status: 'recording', // 'idle', 'recording', 'exporting' — panel starts recording on open
+  status: 'recording', // 'idle', 'recording' — panel starts recording on open
+  exporting: false,    // Export runs alongside recording, it doesn't pause capture
   requests: [],        // Captured requestData objects
   selectedIds: new Set(),
   activeRequestId: null,
@@ -41,6 +44,9 @@ const elements = {
   emptyState: document.getElementById('empty-state'),
   detailPanel: document.getElementById('detail-panel'),
   detailView: document.querySelector('#detail-view code'),
+  detailTruncated: document.getElementById('detail-truncated'),
+  detailTruncatedText: document.getElementById('detail-truncated-text'),
+  showFullBtn: document.getElementById('show-full-btn'),
   copyBtn: document.getElementById('copy-btn'),
   closeDetail: document.getElementById('close-detail'),
   tabBtns: document.querySelectorAll('.tab-btn'),
@@ -194,14 +200,58 @@ function generateFileName(req) {
   return `${ts}_${method}_${cleanPath}.txt`;
 }
 
-function formatRequestFile(req) {
-  let responseBody = req.responseBody;
+// --- Response Formatting ---
+// Pretty-printed bodies are cached (LRU, bounded by total size) so re-opening a request
+// or switching tabs doesn't parse + stringify the same JSON again.
+
+const prettyCache = new Map(); // request id -> formatted body; Map order = least recently used first
+let prettyCacheChars = 0;
+
+function formatBody(body) {
+  if (!body) return '[No Response Body]';
+  if (!/^\s*[[{]/.test(body)) return body; // not JSON-like: skip a parse that would just throw
   try {
-    if (responseBody) {
-      const parsed = JSON.parse(responseBody);
-      responseBody = JSON.stringify(parsed, null, 2);
+    return JSON.stringify(JSON.parse(body), null, 2);
+  } catch (e) {
+    return body;
+  }
+}
+
+function getPrettyBody(req, { cache = true } = {}) {
+  const hit = prettyCache.get(req.id);
+  if (hit !== undefined) {
+    prettyCache.delete(req.id); // mark as most recently used
+    prettyCache.set(req.id, hit);
+    return hit;
+  }
+  const pretty = formatBody(req.responseBody);
+  if (cache && pretty.length <= PRETTY_CACHE_MAX_CHARS) {
+    prettyCache.set(req.id, pretty);
+    prettyCacheChars += pretty.length;
+    for (const [id, value] of prettyCache) {
+      if (prettyCacheChars <= PRETTY_CACHE_MAX_CHARS) break;
+      prettyCache.delete(id);
+      prettyCacheChars -= value.length;
     }
-  } catch (e) {}
+  }
+  return pretty;
+}
+
+function dropPrettyBody(id) {
+  const value = prettyCache.get(id);
+  if (value === undefined) return;
+  prettyCache.delete(id);
+  prettyCacheChars -= value.length;
+}
+
+function clearPrettyCache() {
+  prettyCache.clear();
+  prettyCacheChars = 0;
+}
+
+function formatRequestFile(req) {
+  // Reuse a cached result if the user already viewed it, but don't fill the cache during export
+  const responseBody = getPrettyBody(req, { cache: false });
 
   return `═══════════════════════════════════════════
 REQUEST: ${req.method} ${req.url}
@@ -215,7 +265,7 @@ ${req.curl}
 
 ── RESPONSE BODY ─────────────────────────
 
-${responseBody || '[No Response Body]'}`;
+${responseBody}`;
 }
 
 function generateSessionInfo(selected) {
@@ -242,33 +292,49 @@ function formatDuration(start, end) {
   return `${m}m ${s}s`;
 }
 
+// Lets the browser paint and handle input before continuing a long task.
+function yieldToBrowser() {
+  if (globalThis.scheduler && typeof globalThis.scheduler.yield === 'function') {
+    return globalThis.scheduler.yield();
+  }
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
+const EXPORT_SLICE_MS = 30; // max work between yields, keeps the panel responsive
+
 async function exportSelectedRequests() {
+  if (state.exporting) return;
   const selected = state.requests.filter(r => state.selectedIds.has(r.id));
   if (selected.length === 0) {
     showToast("Please select at least one request", "warning");
     return;
   }
 
-  const originalStatus = state.status;
-  state.status = 'exporting';
-  updateRecordingUI();
-  
+  // Recording keeps going during export; only the export button is locked.
+  state.exporting = true;
+  updateSelectionUI();
+
   elements.progressOverlay.classList.remove('hidden');
   updateProgress(10, "Preparing files...");
+  await yieldToBrowser(); // paint the overlay before the heavy work starts
 
   try {
     const zip = new JSZip();
     zip.file("_session_info.txt", generateSessionInfo(selected));
 
     const total = selected.length;
+    let sliceStart = performance.now();
     for (let i = 0; i < total; i++) {
       const req = selected[i];
-      const fileName = generateFileName(req);
-      const content = formatRequestFile(req);
-      zip.file(fileName, content);
-      
-      const progress = 10 + Math.floor((i / total) * 70);
-      if (i % 5 === 0) updateProgress(progress, `Processing ${i + 1}/${total}...`);
+      zip.file(generateFileName(req), formatRequestFile(req));
+
+      // Formatting big JSON bodies is slow: pause every ~30ms so the progress bar
+      // actually moves and clicks still work, instead of freezing until the loop ends.
+      if (performance.now() - sliceStart > EXPORT_SLICE_MS) {
+        updateProgress(10 + Math.floor(((i + 1) / total) * 70), `Processing ${i + 1}/${total}...`);
+        await yieldToBrowser();
+        sliceStart = performance.now();
+      }
     }
 
     updateProgress(85, "Generating ZIP archive...");
@@ -293,8 +359,8 @@ async function exportSelectedRequests() {
     console.error("Export failed:", err);
     showToast("Export failed: " + err.message, "error");
   } finally {
-    state.status = originalStatus;
-    updateRecordingUI();
+    state.exporting = false;
+    updateSelectionUI();
     setTimeout(() => {
       elements.progressOverlay.classList.add('hidden');
       updateProgress(0, "Ready");
@@ -394,7 +460,20 @@ function buildIndexEntry(id, requests) {
   };
 }
 
+let legacyChecked = false; // old `sessions` blob migrated (or found absent) in this panel
+
+// Reads the session index. The first call also migrates the old storage format, so
+// history doesn't have to be loaded at startup. Call only inside runExclusive().
 async function readIndex() {
+  if (!legacyChecked) {
+    const data = await chrome.storage.local.get([INDEX_KEY, LEGACY_KEY]);
+    let index = data[INDEX_KEY] || [];
+    if (Array.isArray(data[LEGACY_KEY])) {
+      index = await migrateLegacySessions(data[LEGACY_KEY], index);
+    }
+    legacyChecked = true;
+    return index;
+  }
   const { [INDEX_KEY]: index = [] } = await chrome.storage.local.get(INDEX_KEY);
   return index;
 }
@@ -454,13 +533,13 @@ function saveSessionToHistory() {
 
 async function migrateLegacySessions(legacy, index) {
   const items = {};
-  const entries = [];
+  const newIndex = index.slice(0, MAX_SESSIONS);
   for (const s of legacy) {
+    if (newIndex.length >= MAX_SESSIONS) break;
     if (!s || !s.id || !Array.isArray(s.requests) || s.requests.length === 0) continue;
     items[sessionKey(s.id)] = { id: s.id, requests: s.requests };
-    entries.push({ ...buildIndexEntry(s.id, s.requests), date: s.date });
+    newIndex.push({ ...buildIndexEntry(s.id, s.requests), date: s.date });
   }
-  const newIndex = index.concat(entries);
 
   // Remove the old blob first so the copy fits in the quota; put it back if the write fails.
   await chrome.storage.local.remove(LEGACY_KEY);
@@ -473,16 +552,13 @@ async function migrateLegacySessions(legacy, index) {
   return newIndex;
 }
 
+// Called when the History overlay opens (not at startup). Only the small index is read;
+// it is re-read each time so sessions saved from another DevTools window show up.
 function loadHistory() {
   if (!hasStorage) return Promise.resolve();
   return runExclusive(async () => {
     try {
-      const data = await chrome.storage.local.get([INDEX_KEY, LEGACY_KEY]);
-      let index = data[INDEX_KEY] || [];
-      if (Array.isArray(data[LEGACY_KEY])) {
-        index = await migrateLegacySessions(data[LEGACY_KEY], index);
-      }
-      state.history = index;
+      state.history = await readIndex();
     } catch (e) {
       console.error("Failed to load history:", e);
     }
@@ -593,6 +669,7 @@ function clearAllHistory() {
       const keys = Object.keys(all).filter(k =>
         k === INDEX_KEY || k === LEGACY_KEY || k.startsWith('session:'));
       await chrome.storage.local.remove(keys);
+      legacyChecked = true; // the old blob is gone too
     } catch (e) {
       console.error("Failed to clear history:", e);
       showToast('Clear history failed: ' + e.message, 'error');
@@ -620,6 +697,7 @@ async function restoreSession(session) {
   state.sessionId = session.id; // saving again updates this entry instead of copying it
   state.totalBodyChars = 0;     // restored requests have no response bodies
   state.limitWarned = false;
+  clearPrettyCache();
   state.status = 'idle';
   closeDetailPanel();
   updateRecordingUI();
@@ -764,34 +842,56 @@ function closeDetailPanel() {
   if (row) row.classList.remove('active');
   state.activeRequestId = null;
   elements.detailPanel.classList.add('hidden');
+  detailContent = '';
+  detailKey = '';
+  elements.detailView.textContent = '';
+  elements.detailTruncated.classList.add('hidden');
 }
+
+// --- Detail View ---
+let detailContent = '';  // full text of the current tab (Copy uses this, not the truncated view)
+let detailKey = '';      // `${requestId}:${tab}` currently shown
+let detailShowFull = false;
 
 function updateDetailView() {
   if (!state.activeRequestId) return;
   const req = state.requests.find(r => r.id === state.activeRequestId);
   if (!req) return;
 
-  let content = '';
+  const key = `${req.id}:${state.activeTab}`;
+  if (key !== detailKey) {
+    detailKey = key;
+    detailShowFull = false; // a different request/tab starts truncated again
+  }
+
   switch (state.activeTab) {
     case 'curl':
-      content = req.curl;
+      detailContent = req.curl;
       break;
     case 'response':
-      try {
-        const parsed = JSON.parse(req.responseBody);
-        content = JSON.stringify(parsed, null, 2);
-      } catch (e) {
-        content = req.responseBody || '[No Response Body]';
-      }
+      detailContent = getPrettyBody(req); // cached: no re-parse when coming back
       break;
     case 'headers':
-      content = '--- Request Headers ---\n' + 
+      detailContent = '--- Request Headers ---\n' +
                 req.requestHeaders.map(h => `${h.name}: ${h.value}`).join('\n') +
                 '\n\n--- Response Headers ---\n' +
                 req.responseHeaders.map(h => `${h.name}: ${h.value}`).join('\n');
       break;
   }
-  elements.detailView.textContent = content;
+  renderDetailContent();
+}
+
+// Very long text in a wrapping <pre> makes layout slow, so show the first part only.
+function renderDetailContent() {
+  const truncated = !detailShowFull && detailContent.length > MAX_DETAIL_CHARS;
+  elements.detailView.textContent = truncated
+    ? detailContent.slice(0, MAX_DETAIL_CHARS)
+    : detailContent;
+  elements.detailTruncated.classList.toggle('hidden', !truncated);
+  if (truncated) {
+    elements.detailTruncatedText.textContent =
+      `Showing first ${formatBytes(MAX_DETAIL_CHARS)} of ${formatBytes(detailContent.length)} (Copy still copies everything)`;
+  }
 }
 
 function toggleSelection(id, selected) {
@@ -804,7 +904,7 @@ function toggleSelection(id, selected) {
 function updateSelectionUI() {
   const count = state.selectedIds.size;
   elements.selectedCount.textContent = count;
-  elements.exportBtn.disabled = count === 0;
+  elements.exportBtn.disabled = count === 0 || state.exporting;
   
   // Computed from state instead of querying every checkbox in the DOM
   let visibleSelected = 0;
@@ -844,6 +944,7 @@ elements.clearBtn.addEventListener('click', () => {
     state.totalBodyChars = 0;
     state.limitWarned = false;
     state.sessionId = generateId(); // next save starts a new history entry
+    clearPrettyCache();
     closeDetailPanel();
     renderRequestList();
   }
@@ -879,9 +980,10 @@ elements.closeHistory.addEventListener('click', () => {
   elements.historyOverlay.classList.add('hidden');
 });
 
-elements.historySearch.addEventListener('input', () => {
+// Wait until the user pauses typing instead of searching on every keystroke
+elements.historySearch.addEventListener('input', debounce(() => {
   renderHistory();
-});
+}, 250));
 
 elements.clearHistory.addEventListener('click', async () => {
   if (confirm('Delete all history sessions?')) {
@@ -922,8 +1024,13 @@ elements.tabBtns.forEach(btn => {
 
 elements.closeDetail.addEventListener('click', closeDetailPanel);
 
+elements.showFullBtn.addEventListener('click', () => {
+  detailShowFull = true;
+  renderDetailContent();
+});
+
 elements.copyBtn.addEventListener('click', () => {
-  const text = elements.detailView.textContent;
+  const text = detailContent; // full content, even when the view is truncated
   navigator.clipboard.writeText(text).then(() => {
     showToast("Copied to clipboard", "success");
     const originalText = elements.copyBtn.textContent;
@@ -975,6 +1082,7 @@ function enforceMemoryLimits() {
     old.evicted = true; // may still be waiting in pendingRows
     state.totalBodyChars -= bodyLength(old);
     state.selectedIds.delete(old.id);
+    dropPrettyBody(old.id);
     if (state.activeRequestId === old.id) closeDetailPanel();
     const row = rowById.get(old.id);
     if (row) {
@@ -1072,10 +1180,9 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Initialize
+// Initialize — history is loaded only when the History overlay is opened
 updateRecordingUI();
 renderRequestList();
-loadHistory();
 
 console.log("cURL Saver UI initialized");
 
