@@ -7,10 +7,10 @@ Thumbs.db
 
 # Agent/Environment files
 .gemini/
+plans/
 outputs/
 .history/
 .vscode/
-.brain/session.json
 
 # Artifacts
 *.zip

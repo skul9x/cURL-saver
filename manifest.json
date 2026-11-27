@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "cURL & Response Saver",
-  "version": "1.1",
-  "description": "Automatically capture cURL and response body from DevTools with high-performance buffer.",
-  "permissions": ["storage", "unlimitedStorage"],
+  "version": "1.0",
+  "description": "Automatically capture cURL and response body from DevTools.",
+  "permissions": ["storage"],
   "devtools_page": "devtools.html",
   "icons": {
     "16": "icons/icon16.png",
@@ -11,4 +11,3 @@
     "128": "icons/icon128.png"
   }
 }
-

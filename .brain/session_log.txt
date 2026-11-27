@@ -1,5 +1,0 @@
-[2026-11-21T10:30:30Z] Completed Phase 01: Memory Management & Ring Buffer. Implemented addRequestToBuffer, FIFO eviction, reference purging (selectedIds, activeRequestId), onNavigated listener, and Preserve Log UI toggle. Comprehensive test tests/test-phase-01-ring-buffer.js passed (6/6).
-
-[2026-11-21T10:37:00Z] Completed Phase 02: Incremental Rendering & RAF Batching. Implemented scheduleRenderRequest, flushRenderQueue via DocumentFragment, createRowElement with HTML escaping, event delegation on #request-list, buffer eviction DOM sync, and cleared pending queue on session clear/navigated. Comprehensive test tests/test-phase-02-rendering.js passed (6/6).
-
-[2026-11-21T10:45:00Z] Completed Phase 03: Response Body LRU & Truncation. Enforced 500KB cap (MAX_PREVIEW_BODY_SIZE), LRU eviction maintaining 50 active bodies (MAX_BODY_CACHE_COUNT), binary fast-path bypassing .getContent(), and responsive Detail Panel banner notifications for evicted and truncated responses. Comprehensive test tests/test-phase-03-body-lru.js passed (6/6).
